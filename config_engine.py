@@ -21,7 +21,7 @@ KEY_VALUE_RE = re.compile(r'^\s*([A-Za-z_][\w.-]*)\s*=\s*(.+?)\s*$')
 COMMENT_RE = re.compile(r'^\s*[;#]')
 BLANK_RE = re.compile(r'^\s*$')
 ARRAY_RE = re.compile(r'^\[(.*)\]\s*$', re.DOTALL)
-INLINE_TABLE_RE = re.compile(r'^\{(.+)\}\s*$')
+INLINE_TABLE_RE = re.compile(r'^\{(.*)\}\s*$', re.DOTALL)
 STRING_SINGLE_RE = re.compile(r"^'([^']*)'\s*$")
 STRING_DOUBLE_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"\s*$')
 BARE_KEY_RE = re.compile(r'^[A-Za-z_][\w-]*$')
@@ -294,12 +294,14 @@ class ConfigParser:
 
     def _get_or_create_section(self, path: List[str], line_no: int) -> ConfigNode:
         node = self.root
+        path_len = len(path)
         for i, part in enumerate(path):
+            is_last = (i == path_len - 1)
             if not node.has_section(part):
                 node.section(part)
             else:
-                if self.duplicate_section_strategy == 'error':
-                    full_path = '.'.join(path[:i + 1])
+                if is_last and self.duplicate_section_strategy == 'error':
+                    full_path = '.'.join(path)
                     raise ConfigError(f'Line {line_no}: Duplicate section [{full_path}]')
             node = node.section(part)
         return node
@@ -468,6 +470,17 @@ class ConfigParser:
         in_double = False
         bracket_depth = 0
         brace_depth = 0
+        key_has_quotes = False
+        key_quote_char = None
+
+        def process_key(k: str, has_quotes: bool, quote_char: Optional[str]) -> str:
+            k = k.strip()
+            if has_quotes and quote_char and len(k) >= 2 and k[0] == quote_char and k[-1] == quote_char:
+                inner = k[1:-1]
+                if quote_char == '"':
+                    return self._unescape_string(inner)
+                return inner
+            return k
 
         for ch in inner:
             if state == 'key':
@@ -485,13 +498,17 @@ class ConfigParser:
                 else:
                     if ch == "'":
                         in_single = True
+                        key_has_quotes = True
+                        key_quote_char = "'"
                         current_key += ch
                     elif ch == '"':
                         in_double = True
+                        key_has_quotes = True
+                        key_quote_char = '"'
                         current_key += ch
                     elif ch == '=':
                         state = 'value'
-                    elif not ch.isspace():
+                    elif not ch.isspace() or current_key:
                         current_key += ch
             else:
                 if in_single:
@@ -531,15 +548,19 @@ class ConfigParser:
                         brace_depth += 1
                         current_value += ch
                     elif ch == ',':
-                        result[current_key.strip()] = self._parse_value(current_value.strip())
+                        key = process_key(current_key, key_has_quotes, key_quote_char)
+                        result[key] = self._parse_value(current_value.strip())
                         current_key = ''
                         current_value = ''
+                        key_has_quotes = False
+                        key_quote_char = None
                         state = 'key'
                     else:
                         current_value += ch
 
         if current_key.strip():
-            result[current_key.strip()] = self._parse_value(current_value.strip())
+            key = process_key(current_key, key_has_quotes, key_quote_char)
+            result[key] = self._parse_value(current_value.strip())
 
         return result
 
@@ -562,10 +583,27 @@ class ConfigParser:
                     result.append(escape_map[next_char])
                     i += 2
                     continue
-                else:
-                    result.append(next_char)
-                    i += 2
-                    continue
+                elif next_char == 'u' and i + 6 <= len(s):
+                    hex_str = s[i + 2:i + 6]
+                    try:
+                        code_point = int(hex_str, 16)
+                        result.append(chr(code_point))
+                        i += 6
+                        continue
+                    except ValueError:
+                        pass
+                elif next_char == 'U' and i + 10 <= len(s):
+                    hex_str = s[i + 2:i + 10]
+                    try:
+                        code_point = int(hex_str, 16)
+                        result.append(chr(code_point))
+                        i += 10
+                        continue
+                    except ValueError:
+                        pass
+                result.append(next_char)
+                i += 2
+                continue
             result.append(s[i])
             i += 1
         return ''.join(result)
@@ -699,8 +737,10 @@ class ConfigSerializer:
                 result.append('\\r')
             elif ch == '\0':
                 result.append('\\0')
-            elif ord(ch) < 32 or ord(ch) > 126:
+            elif ord(ch) < 32:
                 result.append(f'\\u{ord(ch):04x}')
+            elif ord(ch) > 0x10ffff:
+                result.append(f'\\U{ord(ch):08x}')
             else:
                 result.append(ch)
         return ''.join(result)
